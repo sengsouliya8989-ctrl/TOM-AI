@@ -1,4 +1,4 @@
-import os, time, csv, io, re, secrets
+import os, time, csv, io, re, secrets, json, urllib.request, urllib.error
 from contextlib import contextmanager
 from flask import Flask, request, jsonify, session, Response, render_template_string
 from werkzeug.security import generate_password_hash, check_password_hash
@@ -247,6 +247,91 @@ def command():
         return jsonify(reply="ເພີ່ມວຽກແລ້ວ: "+title)
     return jsonify(reply="ຂ້ອຍຍັງບໍ່ເຂົ້າໃຈຄຳສັ່ງນີ້. ພິມ 'ຊ່ວຍ' ເພື່ອເບິ່ງຄຳສັ່ງ.")
 
+
+@app.get("/api/ai/status")
+def ai_status():
+    e = require_auth()
+    if e: return e
+    return jsonify(configured=bool(os.environ.get("GEMINI_API_KEY")),
+                   provider="Google Gemini" if os.environ.get("GEMINI_API_KEY") else None,
+                   model=os.environ.get("GEMINI_MODEL", "gemini-3.8-flash"))
+
+@app.post("/api/ai/chat")
+def ai_chat():
+    e = require_auth()
+    if e: return e
+    if not csrf_ok(): return jsonify(error="Invalid CSRF token"), 403
+    key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not key:
+        return jsonify(error="AI Core ຍັງບໍ່ໄດ້ເຊື່ອມ. ຕ້ອງຕັ້ງ GEMINI_API_KEY ໃນ Render Environment ກ່ອນ."), 503
+    data = request.get_json(silent=True) or {}
+    message = str(data.get("message", "")).strip()
+    if not message or len(message) > 4000:
+        return jsonify(error="ຂໍ້ຄວາມຕ້ອງມີ 1-4000 ຕົວອັກສອນ"), 400
+    agents = {
+        "jarvis": "You are TOM AI, the Lao-first personal assistant and central coordinator.",
+        "marketing": "You are TOM AI Marketing Manager. Focus on marketing strategy, audience, positioning, campaign planning and measurable KPIs.",
+        "creative": "You are TOM AI Creative Director. Focus on creative concepts, art direction, brand consistency and production briefs.",
+        "designer": "You are TOM AI Graphic Designer. Focus on layout, typography, visual hierarchy, production specifications and practical design guidance.",
+        "content": "You are TOM AI Content Creator. Focus on Lao and English copywriting, social content, scripts and content calendars.",
+        "event": "You are TOM AI Event Planner. Focus on event concepts, operations, schedules, suppliers, budgets and risk plans.",
+        "analyst": "You are TOM AI Data Analyst. Focus on KPIs, reporting, campaign analysis, assumptions and clear calculations."
+    }
+    agent = str(data.get("agent", "jarvis"))
+    if agent not in agents: agent = "jarvis"
+    history = data.get("history", [])
+    if not isinstance(history, list): history = []
+    transcript = []
+    for item in history[-8:]:
+        if isinstance(item, dict) and item.get("role") in ("user", "assistant"):
+            content = str(item.get("content", ""))[:1800]
+            if content: transcript.append(("TOM" if item["role"] == "user" else "TOM AI") + ": " + content)
+    transcript.append("TOM: " + message)
+    prompt = "\n".join(transcript)
+    system_instruction = (
+        agents[agent] + " Respond naturally in Lao unless the user requests another language. "
+        "Be practical, structured and honest. Do not claim to have performed actions you did not perform. "
+        "You may plan, analyze and draft. Never publish, send, purchase, book, spend money, change access, "
+        "delete data or connect personal accounts without explicit approval. Do not ask for passwords, OTPs or API keys. "
+        "Do not claim access to Gmail, Drive, Calendar, contacts, photos, location or private files. "
+        "When information is missing, state assumptions. The user is a marketing and creative professional in Laos; "
+        "automotive brands and creative/event planning may be relevant when the request says so."
+    )
+    body = json.dumps({
+        "model": os.environ.get("GEMINI_MODEL", "gemini-3.8-flash"),
+        "system_instruction": system_instruction,
+        "input": prompt,
+        "store": False,
+        "generation_config": {"thinking_level": "low"}
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        "https://generativelanguage.googleapis.com/v1beta/interactions",
+        data=body, headers={"Content-Type": "application/json", "x-goog-api-key": key}, method="POST"
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=45) as response:
+            result = json.loads(response.read().decode("utf-8"))
+        outputs = []
+        for step in result.get("steps", []):
+            if step.get("type") == "model_output":
+                for part in step.get("content", []):
+                    if part.get("type") == "text" and part.get("text"):
+                        outputs.append(part["text"])
+        answer = "\n".join(outputs).strip()
+        if not answer:
+            return jsonify(error="AI ບໍ່ສົ່ງຄຳຕອບກັບມາ. ລອງໃໝ່."), 502
+        return jsonify(reply=answer, model=result.get("model", os.environ.get("GEMINI_MODEL", "gemini-3.8-flash")))
+    except urllib.error.HTTPError as ex:
+        detail = ex.read().decode("utf-8", "ignore")[:500]
+        if ex.code == 429: msg = "AI Free Tier ເຖິງຂີດຈຳກັດຊົ່ວຄາວ. ກວດໂຄຕ້າໃນ Google AI Studio."
+        elif ex.code in (401, 403): msg = "API Key ຫຼືສິດໃຊ້ Gemini ບໍ່ຖືກຕ້ອງ. ກວດກາ API Key ແລະ Free Tier."
+        else: msg = "Gemini API ຕອບກັບຜິດພາດ. HTTP " + str(ex.code)
+        app.logger.warning("Gemini API error %s: %s", ex.code, detail)
+        return jsonify(error=msg), 502
+    except Exception as ex:
+        app.logger.warning("Gemini API connection error: %s", str(ex)[:300])
+        return jsonify(error="ບໍ່ສາມາດເຊື່ອມ Gemini API ໄດ້. ກວດສະຖານະ Server ແລະ Network."), 502
+
 @app.get("/api/export.csv")
 def export_csv():
     e=require_auth()
@@ -311,13 +396,20 @@ footer{padding:28px 0 0;text-align:center;color:#557188;font:9px Orbitron,sans-s
 </div><p class="small muted" style="margin:14px 0 0">Agent roles are interface placeholders; autonomous execution is not connected yet.</p></div>
 <div class="panel" style="margin-top:16px"><div class="panelhead"><div><div class="eyebrow">MISSION CONTROL</div><h2>ລາຍການວຽກ</h2></div><span id="counts" class="panelhint">SYNCING...</span></div><div class="row" style="margin-bottom:10px"><button class="secondary" onclick="loadTasks()">↻ Refresh</button><button class="secondary" onclick="location.href='/api/export.csv'">Export CSV</button></div><div id="tasks" class="tasklist"></div></div>
 </div></div>
-<div class="panel" style="margin-top:18px"><div class="panelhead"><div><div class="eyebrow">TOM AI INTERFACE</div><h2>ສັ່ງງານຜ່ານ Command Line</h2></div><span class="panelhint">TEXT COMMAND / 02</span></div><div class="commandbox"><input id="cmd" placeholder="ພິມ: ຊ່ວຍ / ລາຍງານ / ເພີ່ມວຽກ: ..."><button class="secondary" onclick="startVoice()" id="voiceBtn">🎙 ສັ່ງດ້ວຍສຽງ</button><button onclick="command()">ສົ່ງຄຳສັ່ງ</button></div><p id="voiceStatus" class="small muted">VOICE INPUT · Browser support required</p><p id="reply"></p><p class="small muted">ຕອນນີ້ຮອງຮັບຄຳສັ່ງພື້ນຖານພາຍໃນລະບົບ; AI chat ແລະ voice ຈະເປັນຂັ້ນຕໍ່ໄປ.</p></div>
+<div class="panel" style="margin-top:18px"><div class="panelhead"><div><div class="eyebrow">TOM AI INTERFACE</div><h2>JARVIS AI Conversation</h2></div><span class="panelhint" id="aiState">CHECKING AI CORE</span></div><div class="row"><select id="agentSelect"><option value="jarvis">JARVIS · Personal Assistant</option><option value="marketing">Marketing Manager</option><option value="creative">Creative Director</option><option value="designer">Graphic Designer</option><option value="content">Content Creator</option><option value="event">Event Planner</option><option value="analyst">Data Analyst</option></select></div><div id="chatLog" style="min-height:110px;max-height:360px;overflow:auto;padding:10px;border:1px solid rgba(91,179,226,.17);border-radius:12px;margin:10px 0;background:rgba(4,15,28,.45)"><p class="muted small">TOM AI · ພ້ອມຮັບຄຳຖາມ. ການສົນທະນານີ້ຈະຢູ່ໃນ Session ປັດຈຸບັນ.</p></div><div class="commandbox"><input id="aiInput" placeholder="TOM, ຊ່ວຍວາງແຜນ Marketing ໃຫ້ຂ້ອຍ..."><button class="secondary" onclick="startVoiceForAI()" id="aiVoiceBtn">🎙 Voice</button><button onclick="askAI()" id="aiSendBtn">Send</button></div><p class="small muted" id="aiPrivacy">AI Core ຕ້ອງຕັ້ງຄ່າ API Key ກ່ອນໃຊ້. ຂໍ້ຄວາມທີ່ສົ່ງຈະໄປຫາ Gemini API ເມື່ອເຊື່ອມຕໍ່ແລ້ວ.</p><hr style="border:0;border-top:1px solid var(--line);margin:16px 0"><div class="eyebrow">LOCAL COMMANDS</div><div class="commandbox"><input id="cmd" placeholder="ຄຳສັ່ງ: ຊ່ວຍ / ລາຍງານ / ເພີ່ມວຽກ: ..."><button class="secondary" onclick="startVoice()" id="voiceBtn">🎙 Voice</button><button onclick="command()">Run</button></div><p id="voiceStatus" class="small muted">LOCAL VOICE COMMAND · Browser support required</p><p id="reply"></p></div>
 <footer>TOM AI · PRIVATE INTELLIGENCE WORKSPACE · BUILDING THE FUTURE</footer>
 </section></main>
 <script>
 let csrf='',needsSetup=false;
+
+let aiHistory=[];
+async function checkAI(){try{let d=await api('/api/ai/status');aiState.textContent=d.configured?'AI CORE · CONNECTED':'AI CORE · NOT CONNECTED';aiState.style.color=d.configured?'var(--mint)':'#f2c879';if(!d.configured)aiPrivacy.textContent='AI ຍັງບໍ່ເຊື່ອມ. ຕ້ອງເພີ່ມ GEMINI_API_KEY ໃນ Render Environment ໂດຍເຈົ້າເອງ. ບໍ່ຕ້ອງສົ່ງ Key ໃຫ້ ChatGPT.';else aiPrivacy.textContent='Gemini AI ເຊື່ອມແລ້ວ. ຂໍ້ຄວາມແລະປະຫວັດສົນທະນາສັ້ນໆຈະຖືກສົ່ງໄປ Google ເພື່ອປະມວນຜົນ.'}catch(e){aiState.textContent='AI CORE · STATUS ERROR'}}
+function addChat(role,text){let p=document.createElement('p');p.style.cssText='white-space:pre-wrap;line-height:1.7;font-size:13px;margin:9px 0;padding:10px 12px;border-radius:10px;background:'+(role==='user'?'rgba(35,105,151,.2)':'rgba(21,52,76,.35)');let b=document.createElement('b');b.textContent=role==='user'?'TOM':'TOM AI';b.style.color=role==='user'?'#7dcfff':'#75e8d0';let span=document.createElement('span');span.textContent='\n'+text;p.append(b,span);chatLog.append(p);chatLog.scrollTop=chatLog.scrollHeight}
+async function askAI(){let msg=aiInput.value.trim();if(!msg)return;addChat('user',msg);aiInput.value='';aiSendBtn.disabled=true;aiSendBtn.textContent='Thinking...';try{let d=await api('/api/ai/chat',{method:'POST',body:JSON.stringify({message:msg,agent:agentSelect.value,history:aiHistory})});addChat('assistant',d.reply);aiHistory.push({role:'user',content:msg},{role:'assistant',content:d.reply});aiHistory=aiHistory.slice(-8)}catch(e){addChat('assistant',e.message)}finally{aiSendBtn.disabled=false;aiSendBtn.textContent='Send'}}
+function startVoiceForAI(){const SR=window.SpeechRecognition||window.webkitSpeechRecognition;if(!SR){aiPrivacy.textContent='Browser ນີ້ບໍ່ຮອງຮັບ Speech Recognition. ລອງ Chrome.';return}let rec=new SR();rec.lang='lo-LA';rec.interimResults=false;aiVoiceBtn.disabled=true;aiPrivacy.textContent='ກຳລັງຟັງ...';rec.onresult=e=>{aiInput.value=e.results[0][0].transcript;askAI()};rec.onerror=e=>{aiPrivacy.textContent='Voice error: '+e.error};rec.onend=()=>{aiVoiceBtn.disabled=false};try{rec.start()}catch(e){aiVoiceBtn.disabled=false}}
+
 async function api(url,opts={}){opts.headers={...(opts.headers||{}),'Content-Type':'application/json'};if(csrf)opts.headers['X-CSRF-Token']=csrf;let r=await fetch(url,opts);let d=await r.json().catch(()=>({}));if(!r.ok)throw Error(d.error||'Request failed');return d}
-async function boot(){try{let me=await api('/api/me');if(me.authenticated){csrf=me.csrf;showApp(me.username);return}let s=await api('/api/setup-status');needsSetup=s.needs_setup;document.getElementById('authTitle').textContent=needsSetup?'ຕັ້ງຄ່າ TOM AI':'ເຂົ້າລະບົບ';document.getElementById('authHelp').textContent=needsSetup?'ສ້າງບັນຊີເຈົ້າຂອງຄັ້ງທຳອິດ. ຈື່ລະຫັດຜ່ານໄວ້.':'ໃຊ້ບັນຊີ TOM AI ຂອງເຈົ້າ.';document.getElementById('authBtn').textContent=needsSetup?'ສ້າງບັນຊີ':'ເຂົ້າລະບົບ'}catch(e){document.getElementById('authMsg').textContent='ບໍ່ສາມາດເຊື່ອມ Server: '+e.message}}
+async function boot(){try{let me=await api('/api/me');if(me.authenticated){csrf=me.csrf;showApp(me.username);checkAI();return}let s=await api('/api/setup-status');needsSetup=s.needs_setup;document.getElementById('authTitle').textContent=needsSetup?'ຕັ້ງຄ່າ TOM AI':'ເຂົ້າລະບົບ';document.getElementById('authHelp').textContent=needsSetup?'ສ້າງບັນຊີເຈົ້າຂອງຄັ້ງທຳອິດ. ຈື່ລະຫັດຜ່ານໄວ້.':'ໃຊ້ບັນຊີ TOM AI ຂອງເຈົ້າ.';document.getElementById('authBtn').textContent=needsSetup?'ສ້າງບັນຊີ':'ເຂົ້າລະບົບ'}catch(e){document.getElementById('authMsg').textContent='ບໍ່ສາມາດເຊື່ອມ Server: '+e.message}}
 async function authSubmit(){let u=username.value,p=password.value;try{let d=await api(needsSetup?'/api/setup':'/api/login',{method:'POST',body:JSON.stringify({username:u,password:p})});csrf=d.csrf;showApp(d.username)}catch(e){authMsg.textContent=e.message}}
 function showApp(u){auth.classList.add('hidden');app.classList.remove('hidden');userbar.classList.remove('hidden');who.textContent=u;loadTasks()}
 async function logout(){try{await api('/api/logout',{method:'POST'})}finally{location.reload()}}
