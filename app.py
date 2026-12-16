@@ -278,7 +278,7 @@ async function addTask(){try{await api('/api/tasks',{method:'POST',body:JSON.str
 async function patchTask(id,d){try{await api('/api/tasks/'+id,{method:'PATCH',body:JSON.stringify(d)});loadTasks()}catch(e){alert(e.message)}}
 async function removeTask(id){if(!confirm('ຢືນຢັນລຶບວຽກນີ້?'))return;try{await api('/api/tasks/'+id,{method:'DELETE'});loadTasks()}catch(e){alert(e.message)}}
 async function command(){try{let d=await api('/api/command',{method:'POST',body:JSON.stringify({text:cmd.value})});reply.textContent=d.reply;loadTasks()}catch(e){reply.textContent=e.message}}
-boot();
+if('serviceWorker' in navigator){window.addEventListener('load',()=>navigator.serviceWorker.register('/sw.js').catch(()=>{}));}\nboot();
 </script></body></html>"""
 
 @app.get("/")
@@ -289,7 +289,26 @@ def index():
 def manifest():
     return jsonify(name="TOM AI", short_name="TOM AI", start_url="/", display="standalone",
                    background_color="#0c1220", theme_color="#101827",
-                   description="Lao-first TOM AI task workspace")
+                   description="Lao-first TOM AI task workspace",
+                   icons=[{"src":"/icon.svg","sizes":"any","type":"image/svg+xml","purpose":"any maskable"}])
+
+@app.get("/icon.svg")
+def icon():
+    return Response('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><rect width="512" height="512" rx="112" fill="#101827"/><path d="M90 145h332v58H300v180h-88V203H90z" fill="#e7eef9"/><circle cx="382" cy="355" r="32" fill="#79d5b0"/></svg>', mimetype="image/svg+xml")
+
+@app.get("/sw.js")
+def service_worker():
+    js = """const CACHE='tom-ai-shell-v1';
+const SHELL=['/','/manifest.webmanifest','/icon.svg'];
+self.addEventListener('install',e=>e.waitUntil(caches.open(CACHE).then(c=>c.addAll(SHELL))));
+self.addEventListener('activate',e=>e.waitUntil(caches.keys().then(keys=>Promise.all(keys.filter(k=>k!==CACHE).map(k=>caches.delete(k))))));
+self.addEventListener('fetch',e=>{
+  const u=new URL(e.request.url);
+  if(e.request.method!=='GET'||u.origin!==self.location.origin||u.pathname.startsWith('/api/'))return;
+  if(e.request.mode==='navigate'){e.respondWith(fetch(e.request).then(r=>{const copy=r.clone();caches.open(CACHE).then(c=>c.put('/',copy));return r}).catch(()=>caches.match('/')));return;}
+  e.respondWith(caches.match(e.request).then(hit=>hit||fetch(e.request)));
+});"""
+    return Response(js, mimetype="application/javascript", headers={"Service-Worker-Allowed":"/"})
 
 @app.get("/robots.txt")
 def robots():
