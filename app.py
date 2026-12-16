@@ -278,7 +278,8 @@ async function addTask(){try{await api('/api/tasks',{method:'POST',body:JSON.str
 async function patchTask(id,d){try{await api('/api/tasks/'+id,{method:'PATCH',body:JSON.stringify(d)});loadTasks()}catch(e){alert(e.message)}}
 async function removeTask(id){if(!confirm('ຢືນຢັນລຶບວຽກນີ້?'))return;try{await api('/api/tasks/'+id,{method:'DELETE'});loadTasks()}catch(e){alert(e.message)}}
 async function command(){try{let d=await api('/api/command',{method:'POST',body:JSON.stringify({text:cmd.value})});reply.textContent=d.reply;loadTasks()}catch(e){reply.textContent=e.message}}
-if('serviceWorker' in navigator){window.addEventListener('load',()=>navigator.serviceWorker.register('/sw.js').catch(()=>{}));}\nboot();
+if('serviceWorker' in navigator){window.addEventListener('load',()=>navigator.serviceWorker.register('/sw.js').catch(()=>{}));}
+boot();
 </script></body></html>"""
 
 @app.get("/")
